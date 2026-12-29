@@ -6,7 +6,18 @@ use crate::types::{
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
+use std::fmt;
 use std::time::Duration;
+
+// Keep credentials out of both the builder and client's derived Debug output.
+#[derive(Clone)]
+struct ApiKey(String);
+
+impl fmt::Debug for ApiKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
 
 /// Default SpicyAPI production origin.
 pub const DEFAULT_BASE_URL: &str = "https://api.spicyapi.ai";
@@ -17,7 +28,7 @@ pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
 /// Builder for configuring a [`Client`].
 #[derive(Debug, Clone)]
 pub struct ClientBuilder {
-    api_key: Option<String>,
+    api_key: Option<ApiKey>,
     base_url: String,
     timeout: Duration,
     user_agent: String,
@@ -41,7 +52,7 @@ impl ClientBuilder {
         self.api_key = if trimmed.is_empty() {
             None
         } else {
-            Some(trimmed)
+            Some(ApiKey(trimmed))
         };
         self
     }
@@ -85,6 +96,23 @@ impl ClientBuilder {
             .user_agent(&self.user_agent)
             .build();
 
+        let parsed = agent
+            .get(&base_url)
+            .request_url()
+            .map_err(|_| Error::Config("base_url must be a valid HTTP(S) URL".to_string()))?;
+        let url = parsed.as_url();
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || base_url.chars().any(char::is_whitespace)
+        {
+            return Err(Error::Config(
+                "base_url must not include credentials, whitespace, a query or a fragment"
+                    .to_string(),
+            ));
+        }
+
         Ok(Client {
             agent,
             api_key: self.api_key,
@@ -98,7 +126,7 @@ impl ClientBuilder {
 #[derive(Debug, Clone)]
 pub struct Client {
     agent: ureq::Agent,
-    api_key: Option<String>,
+    api_key: Option<ApiKey>,
     base_url: String,
     timeout: Duration,
 }
@@ -124,6 +152,9 @@ impl Client {
         let api_key = std::env::var("SPICY_API_KEY").map_err(|_| {
             Error::Config("SPICY_API_KEY environment variable is not set".to_string())
         })?;
+        if api_key.trim().is_empty() {
+            return Err(Error::Config("SPICY_API_KEY must not be empty".to_string()));
+        }
         let mut builder = Self::builder().api_key(api_key);
         if let Ok(base_url) = std::env::var("SPICY_API_BASE_URL") {
             if !base_url.trim().is_empty() {
@@ -148,11 +179,10 @@ impl Client {
         };
         let url = format!("{}{}", self.base_url, path);
         let mut req = self.agent.get(&url).set("Accept", "application/json");
-        if let Some(key) = &self.api_key {
+        if let Some(ApiKey(key)) = &self.api_key {
             req = req.set("Authorization", &format!("Bearer {key}"));
         }
-        let (status, body, _) = execute_request(req)?;
-        parse_envelope(status, &body)
+        self.decode(execute_request(req))
     }
 
     /// Requests a USD price quote via `POST /api/v1/jobs/quote`.
@@ -166,8 +196,21 @@ impl Client {
             .set("Authorization", &format!("Bearer {key}"))
             .set("Accept", "application/json")
             .set("Content-Type", "application/json");
-        let (status, body, _) = execute_json_request(req, &payload)?;
-        parse_envelope(status, &body)
+        let quote: TaskQuote = self.decode(execute_json_request(req, &payload))?;
+        if quote.currency != "USD"
+            || quote.quote_id.trim().is_empty()
+            || !valid_usd(&quote.estimated_cost)
+            || !valid_usd(&quote.max_charge)
+            || quote
+                .expected_charge
+                .as_deref()
+                .is_some_and(|s| !valid_usd(s))
+        {
+            return Err(Error::InvalidResponse(
+                "expected a valid USD quote".to_string(),
+            ));
+        }
+        Ok(quote)
     }
 
     /// Submits an asynchronous generation task via `POST /api/v1/jobs/createTask`.
@@ -182,6 +225,22 @@ impl Client {
         options: &CreateTaskOptions,
     ) -> Result<CreateTaskResponse> {
         let key = self.require_api_key()?;
+        if request
+            .expected_cost
+            .as_deref()
+            .is_some_and(|s| !valid_usd(s))
+        {
+            return Err(Error::Config(
+                "expected_cost must be a non-negative USD decimal with at most nine fractional digits".to_string(),
+            ));
+        }
+        if request
+            .quote_id
+            .as_deref()
+            .is_some_and(|id| id.trim().is_empty())
+        {
+            return Err(Error::Config("quote_id must not be empty".to_string()));
+        }
         let url = match options.wait_seconds {
             Some(wait) => format!("{}/api/v1/jobs/createTask?wait={wait}", self.base_url),
             None => format!("{}/api/v1/jobs/createTask", self.base_url),
@@ -211,8 +270,7 @@ impl Client {
             req = req.set("X-Spicy-Retention", &retention.to_string());
         }
 
-        let (status, body, _) = execute_json_request(req, &payload)?;
-        parse_envelope(status, &body)
+        self.decode(execute_json_request(req, &payload))
     }
 
     /// Fetches the current status and outputs of a task via `GET /api/v1/jobs/recordInfo`.
@@ -232,8 +290,7 @@ impl Client {
             .get(&url)
             .set("Authorization", &format!("Bearer {key}"))
             .set("Accept", "application/json");
-        let (status, body, _) = execute_request(req)?;
-        parse_envelope(status, &body)
+        self.decode(execute_request(req))
     }
 
     /// Calls the OpenAI-compatible chat completions endpoint at `POST /v1/chat/completions`.
@@ -242,6 +299,7 @@ impl Client {
         request: &ChatCompletionRequest,
     ) -> Result<ChatCompletionResponse> {
         self.send_chat_completions(request, None)
+            .map_err(|err| self.redact(err))
     }
 
     /// Calls `POST /v1/chat/completions` with an `Idempotency-Key` header.
@@ -251,6 +309,7 @@ impl Client {
         idempotency_key: &str,
     ) -> Result<ChatCompletionResponse> {
         self.send_chat_completions(request, Some(idempotency_key))
+            .map_err(|err| self.redact(err))
     }
 
     fn send_chat_completions<T: Serialize>(
@@ -290,16 +349,59 @@ impl Client {
         Ok(parsed)
     }
 
+    fn decode<T: DeserializeOwned>(
+        &self,
+        response: Result<(u16, String, Option<String>)>,
+    ) -> Result<T> {
+        response
+            .and_then(|(status, body, _)| parse_envelope(status, &body))
+            .map_err(|err| self.redact(err))
+    }
+
+    // Only scrub errors. A successful model response must be returned unchanged.
+    fn redact(&self, err: Error) -> Error {
+        let Some(ApiKey(key)) = &self.api_key else {
+            return err;
+        };
+        let clean = |text: String| text.replace(key, "[REDACTED]");
+        match err {
+            Error::Api {
+                status,
+                code,
+                message,
+                request_id,
+            } => Error::Api {
+                status,
+                code: code.map(clean),
+                message: clean(message),
+                request_id: request_id.map(clean),
+            },
+            Error::Http(text) => Error::Http(clean(text)),
+            Error::Json(ref source) if source.to_string().contains(key) => {
+                Error::InvalidResponse("invalid JSON response".to_string())
+            }
+            other => other,
+        }
+    }
+
     fn require_api_key(&self) -> Result<&str> {
         self.api_key
-            .as_deref()
-            .filter(|s| !s.is_empty())
+            .as_ref()
+            .map(|key| key.0.as_str())
             .ok_or_else(|| {
                 Error::Config(
                     "an API key is required for this endpoint; set SPICY_API_KEY or pass it to Client::new"
                         .to_string(),
                 )
             })
+    }
+}
+
+fn valid_usd(value: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match value.split_once('.') {
+        Some((whole, fraction)) => digits(whole) && digits(fraction) && fraction.len() <= 9,
+        None => digits(value),
     }
 }
 
@@ -362,7 +464,8 @@ fn parse_envelope<T: DeserializeOwned>(status: u16, body: &str) -> Result<T> {
         });
     }
 
-    let env: Envelope<T> = serde_json::from_str(body)?;
+    // An error envelope can carry a different data shape from a success.
+    let env: Envelope<Value> = serde_json::from_str(body)?;
     if env.code != 200 {
         return Err(Error::Api {
             status,
@@ -376,9 +479,10 @@ fn parse_envelope<T: DeserializeOwned>(status: u16, body: &str) -> Result<T> {
         });
     }
 
-    env.data.ok_or_else(|| {
+    let data = env.data.ok_or_else(|| {
         Error::InvalidResponse("response envelope succeeded without a data payload".to_string())
-    })
+    })?;
+    Ok(serde_json::from_value(data)?)
 }
 
 fn parse_chat_error(status: u16, body: &str) -> Error {

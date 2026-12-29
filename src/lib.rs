@@ -2,7 +2,7 @@
 //! catalog, USD job quoting, asynchronous media generation tasks, and OpenAI-compatible chat
 //! completions.
 //!
-//! Full API reference and guides live at <https://docs.spicyapi.ai>.
+//! Full API reference and guides live at <https://spicyapi.ai/docs>.
 //!
 //! # Quick start
 //!
@@ -47,7 +47,7 @@
 //! }
 //! ```
 //!
-//! See <https://spicyapi.ai> for pricing and model capabilities, and <https://docs.spicyapi.ai>
+//! See <https://spicyapi.ai> for pricing and model capabilities, and <https://spicyapi.ai/docs>
 //! for endpoint specifications.
 
 mod client;

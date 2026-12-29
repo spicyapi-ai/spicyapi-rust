@@ -4,7 +4,7 @@ Rust client for [SpicyAPI](https://spicyapi.ai) — a unified API for image, vid
 models with upfront USD quoting and pay-as-you-go execution.
 
 - Platform: <https://spicyapi.ai>
-- Documentation: <https://docs.spicyapi.ai>
+- Documentation: <https://spicyapi.ai/docs>
 - Crate docs: <https://docs.rs/spicyapi>
 - Support: `support@spicyapi.ai`
 

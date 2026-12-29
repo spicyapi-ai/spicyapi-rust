@@ -383,3 +383,218 @@ fn missing_api_key_fails_before_network_call() {
         .expect_err("should require api key");
     assert!(matches!(err, Error::Config(_)));
 }
+
+fn mock_client(status: u16, body: String) -> (Client, thread::JoinHandle<RecordedRequest>) {
+    let (url, server) = spawn_mock_server(status, vec![], body);
+    let client = Client::builder()
+        .api_key("fixture-key")
+        .base_url(url)
+        .build()
+        .unwrap();
+    (client, server)
+}
+
+#[test]
+fn client_and_builder_debug_do_not_expose_credentials() {
+    let builder = Client::builder().api_key("fixture-key");
+    assert!(!format!("{builder:?}").contains("fixture-key"));
+    let client = builder.build().unwrap();
+    assert!(!format!("{client:?}").contains("fixture-key"));
+}
+
+#[test]
+fn error_envelope_redacts_echoed_key_in_all_diagnostics() {
+    let (client, server) = mock_client(
+        401,
+        json!({
+            "code":40101,"msg":"invalid Bearer fixture-key","request_id":"req-fixture-key"
+        })
+        .to_string(),
+    );
+    let err = client.get_task("t").unwrap_err();
+    server.join().unwrap();
+    assert!(!format!("{err:?} {err}").contains("fixture-key"));
+    assert!(
+        matches!(err, Error::Api{status:401,code: Some(code), message, request_id: Some(id)}
+        if code=="40101" && message.contains("invalid") && id.starts_with("req-"))
+    );
+}
+
+#[test]
+fn chat_error_preserves_numeric_code_on_service_failure() {
+    let (client, server) = mock_client(
+        503,
+        json!({
+            "error":{"code":50302,"message":"try later fixture-key"},"request_id":"req-5"
+        })
+        .to_string(),
+    );
+    let err = client
+        .chat_completions(&ChatCompletionRequest::new(
+            "m",
+            vec![ChatMessage::user("hi")],
+        ))
+        .unwrap_err();
+    server.join().unwrap();
+    assert!(!err.to_string().contains("fixture-key"));
+    assert!(
+        matches!(err, Error::Api{status:503, code:Some(code), request_id:Some(id), ..}
+        if code=="50302" && id=="req-5")
+    );
+}
+
+#[test]
+fn malformed_gateway_reply_is_redacted() {
+    let (client, server) = mock_client(502, "Bad gateway: fixture-key".into());
+    let err = client.list_models(None).unwrap_err();
+    server.join().unwrap();
+    assert!(matches!(
+        err,
+        Error::Api {
+            status: 502,
+            code: None,
+            ..
+        }
+    ));
+    assert!(!err.to_string().contains("fixture-key"));
+}
+
+#[test]
+fn business_failure_is_not_decoded_as_a_successful_task() {
+    let (client, server) = mock_client(
+        200,
+        json!({
+            "code":40901,"msg":"Price changed","request_id":"r-2","data":{"reason":"refresh_quote"}
+        })
+        .to_string(),
+    );
+    let err = client
+        .create_task(&CreateTaskRequest::new("m", json!({})))
+        .unwrap_err();
+    server.join().unwrap();
+    assert!(
+        matches!(err, Error::Api{status:200,code:Some(code),request_id:Some(id),..}
+        if code=="40901" && id=="r-2")
+    );
+}
+
+#[test]
+fn rejected_costs_never_reach_the_transport() {
+    let client = Client::builder()
+        .api_key("fixture-key")
+        .base_url("http://127.0.0.1:9")
+        .build()
+        .unwrap();
+    for bad in [
+        "",
+        "-1",
+        "+2",
+        "NaN",
+        "1e-4",
+        "1.",
+        ".1",
+        " 1",
+        "0.1234567890",
+        "1.2.3",
+    ] {
+        let req = CreateTaskRequest::new("m", json!({})).with_quote("q", bad);
+        assert!(
+            matches!(client.create_task(&req), Err(Error::Config(_))),
+            "{bad}"
+        );
+    }
+    let req = CreateTaskRequest::new("m", json!({})).with_quote("   ", "0");
+    assert!(matches!(client.create_task(&req), Err(Error::Config(_))));
+}
+
+#[test]
+fn nano_usd_is_sent_verbatim_without_float_conversion() {
+    let (client, server) = mock_client(
+        202,
+        json!({"code":200,"data":{
+            "taskId":"t","state":"queued","estimatedCost":"0.000000001","deadlineAt":"later"
+        }})
+        .to_string(),
+    );
+    let task = CreateTaskRequest::new("m", json!({})).with_quote("q", "0.000000001");
+    client.create_task(&task).unwrap();
+    let sent: serde_json::Value = serde_json::from_str(&server.join().unwrap().body).unwrap();
+    assert_eq!(sent["expectedCost"], "0.000000001");
+    assert_eq!(sent["quoteId"], "q");
+}
+
+#[test]
+fn quote_rejects_wrong_currency_and_non_decimal_amounts() {
+    for (field, bad) in [
+        ("currency", "EUR"),
+        ("maxCharge", "-2"),
+        ("estimatedCost", "NaN"),
+        ("quoteId", " "),
+        ("expectedCharge", "1e-3"),
+    ] {
+        let mut data = json!({"quoteId":"q","model":"m","currency":"USD","estimatedCost":"1.00",
+            "maxCharge":"1.00","unit":"image","quantity":"1","expiresAt":"later"});
+        data[field] = json!(bad);
+        let (client, server) = mock_client(200, json!({"code":200,"data":data}).to_string());
+        assert!(matches!(
+            client.quote(&QuoteRequest::new("m", json!({}))),
+            Err(Error::InvalidResponse(_))
+        ));
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn poll_encodes_task_id_and_preserves_base_path() {
+    let (url,server)=spawn_mock_server(200,vec![],json!({"code":200,"data":{
+        "taskId":"a/b &+?","model":"m","state":"delayed","cost":"0","settled":false,"createdAt":"now"
+    }}).to_string());
+    let client = Client::builder()
+        .api_key("fixture-key")
+        .base_url(format!(" {url}/proxy/// "))
+        .build()
+        .unwrap();
+    let record = client.get_task(" a/b &+? ").unwrap();
+    assert_eq!(record.state, TaskState::Unknown);
+    assert!(!record.is_terminal());
+    assert_eq!(
+        server.join().unwrap().target,
+        "/proxy/api/v1/jobs/recordInfo?taskId=a%2Fb%20%26%2B%3F"
+    );
+    assert!(TaskState::Canceled.is_terminal());
+    assert!(TaskState::Expired.is_terminal());
+}
+
+#[test]
+fn ambiguous_urls_and_zero_timeout_are_rejected_locally() {
+    for url in [
+        "https://",
+        "https://bad host",
+        "https://fixture-key@example.test",
+        "https://example.test/?q=1",
+        "https://example.test/#frag",
+    ] {
+        let err = Client::builder().base_url(url).build().unwrap_err();
+        assert!(matches!(err, Error::Config(_)));
+        assert!(!err.to_string().contains("fixture-key"));
+    }
+    assert!(matches!(
+        Client::builder().timeout(std::time::Duration::ZERO).build(),
+        Err(Error::Config(_))
+    ));
+}
+
+#[test]
+fn read_timeout_returns_a_transport_error() {
+    // A listening socket completes the handshake but never supplies a response.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = Client::builder()
+        .api_key("fixture-key")
+        .base_url(format!("http://{}", listener.local_addr().unwrap()))
+        .timeout(std::time::Duration::from_millis(80))
+        .build()
+        .unwrap();
+    let err = client.get_task("t").unwrap_err();
+    assert!(matches!(err, Error::Http(_)));
+    assert!(!err.to_string().contains("fixture-key"));
+}
